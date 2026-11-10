@@ -753,6 +753,13 @@ DeviceMonitorPage::DeviceMonitorPage(
 
 DeviceMonitorPage::~DeviceMonitorPage()
 {
+    // The SFTP refresh worker is not a QObject child of the page. Wait for it
+    // before the page is destroyed so its completion path cannot dereference
+    // the page while it is being torn down.
+    if (m_robotTrajectoryRefreshThread != nullptr) {
+        m_robotTrajectoryRefreshThread->wait();
+        m_robotTrajectoryRefreshThread = nullptr;
+    }
     if (m_waterLoopMonitorThread != nullptr) {
         m_waterLoopMonitorThread->stopMonitoring();
     }
@@ -2614,6 +2621,12 @@ void DeviceMonitorPage::refreshRobotTrajectoryFiles()
             page->setRobotArmStatus(QStringLiteral("SFTP 刷新轨迹列表失败：%1").arg(message));
         }, Qt::QueuedConnection);
     });
+    m_robotTrajectoryRefreshThread = refreshThread;
+    connect(refreshThread, &QThread::finished, this, [this, refreshThread]() {
+        if (m_robotTrajectoryRefreshThread == refreshThread) {
+            m_robotTrajectoryRefreshThread = nullptr;
+        }
+    });
     connect(refreshThread, &QThread::finished, refreshThread, &QObject::deleteLater);
     refreshThread->start();
 }
@@ -3424,9 +3437,13 @@ void DeviceMonitorPage::zeroAllThreeAxisMotors()
 
 void DeviceMonitorPage::refreshThreeAxisMotors()
 {
-    if (!m_threeAxisGateway.isGatewayOpen()) {
+    // Refresh performs several synchronous SDK calls and can trigger modal
+    // safety UI through handleWaterTankLevelSensors(). A nested event loop
+    // must not start a second refresh against the same gateway state.
+    if (m_threeAxisRefreshBusy || !m_threeAxisGateway.isGatewayOpen()) {
         return;
     }
+    ScopedBusyFlag busyGuard(m_threeAxisRefreshBusy);
 
     for (int index = 0; index < static_cast<int>(kThreeAxisNodeIds.size()); ++index) {
         if (!threeAxisNodeAvailable(index)) {
@@ -4493,6 +4510,12 @@ bool DeviceMonitorPage::runThreeAxisCommand(int axisIndex, const QString& action
 
 bool DeviceMonitorPage::selectThreeAxisNode(int axisIndex, QString* errorMessage)
 {
+    if (axisIndex < 0 || axisIndex >= static_cast<int>(kThreeAxisNodeIds.size())) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("three-axis axis index is out of range");
+        }
+        return false;
+    }
     if (!m_threeAxisGateway.isGatewayOpen()) {
         if (errorMessage != nullptr) {
             *errorMessage = QStringLiteral("UIM 网关尚未打开");

@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QLabel>
 #include <QStringList>
+#include <QPointer>
 #include <QTimer>
 #include <QVector>
 #include <QWidget>
@@ -36,6 +37,7 @@ class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
 class QSpinBox;
+class QThread;
 
 namespace panthera::modules {
 
@@ -310,6 +312,7 @@ private:
     QString m_waterTankLowLevelReadError;
     bool m_updatingRobotArmSwitches {false};
     bool m_robotTrajectoryRefreshRunning {false};
+    QPointer<QThread> m_robotTrajectoryRefreshThread;
     panthera::adapters::anthone::Lu926TemperatureModbusClient m_temperatureClient;
     panthera::adapters::liquidlevel::LiquidLevelModbusClient m_liquidLevelClient;
     quint8 m_liquidLevelAddress {panthera::adapters::liquidlevel::LiquidLevelModbusClient::kDefaultAddress};
@@ -437,6 +440,7 @@ private:
     std::array<bool, 3> m_threeAxisContinuousMoving {false, false, false};
     std::array<int, 3> m_threeAxisContinuousDirections {0, 0, 0};
     QTimer m_threeAxisRefreshTimer;
+    bool m_threeAxisRefreshBusy {false};
     QVector<QCheckBox*> m_faultToggles;
 };
 
