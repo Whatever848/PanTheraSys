@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -79,6 +80,92 @@ bool directionButtonsAgree(const DeviceMonitorPage& page)
     return true;
 }
 
+// Record Modbus writes without opening a serial port. Write commands in this
+// protocol also support devices that do not echo a response.
+class RecordingPumpPort final : public QSerialPort {
+public:
+    RecordingPumpPort() { setOpenMode(QIODevice::ReadWrite); }
+    ~RecordingPumpPort() override { close(); }
+
+    void close() override { setOpenMode(QIODevice::NotOpen); }
+    bool waitForBytesWritten(int) override { return !failWrites; }
+    bool waitForReadyRead(int) override { return !m_reply.isEmpty(); }
+    qint64 bytesAvailable() const override { return QSerialPort::bytesAvailable() + m_reply.size(); }
+
+    QVector<QByteArray> frames;
+    bool failWrites {false};
+
+protected:
+    qint64 writeData(const char* data, qint64 size) override
+    {
+        const QByteArray frame(data, static_cast<qsizetype>(size));
+        frames.push_back(frame);
+        if (!failWrites && frame.size() > 2 && static_cast<quint8>(frame.at(1)) == 0x03) {
+            m_reply = QByteArray::fromHex("000304000043C8");
+            m_reply[0] = frame[0];
+            const auto crc = panthera::adapters::waterpump::WaterPumpModbusClient::modbusCrc(m_reply);
+            m_reply.append(static_cast<char>(crc & 0xff));
+            m_reply.append(static_cast<char>(crc >> 8));
+        }
+        return failWrites ? -1 : size;
+    }
+
+    qint64 readData(char* data, qint64 maxSize) override
+    {
+        const auto size = std::min<qint64>(maxSize, m_reply.size());
+        std::memcpy(data, m_reply.constData(), static_cast<size_t>(size));
+        m_reply.remove(0, static_cast<qsizetype>(size));
+        return size;
+    }
+
+private:
+    QByteArray m_reply;
+};
+
+class RecordingLevelPort final : public QSerialPort {
+public:
+    RecordingLevelPort() { setOpenMode(QIODevice::ReadWrite); }
+    ~RecordingLevelPort() override { close(); }
+
+    void close() override { setOpenMode(QIODevice::NotOpen); }
+    bool waitForBytesWritten(int) override { return true; }
+    bool waitForReadyRead(int) override { return !m_reply.isEmpty(); }
+    qint64 bytesAvailable() const override { return QSerialPort::bytesAvailable() + m_reply.size(); }
+
+    QVector<double> levels;
+    QVector<QByteArray> frames;
+
+protected:
+    qint64 writeData(const char* data, qint64 size) override
+    {
+        frames.push_back(QByteArray(data, static_cast<qsizetype>(size)));
+        if (!levels.isEmpty()) {
+            const double level = levels.takeFirst();
+            if (level >= 0.0) {
+                const auto rawValue = static_cast<quint16>(qRound(level * 10.0));
+                m_reply = QByteArray::fromHex("0103020000");
+                m_reply[3] = static_cast<char>(rawValue >> 8);
+                m_reply[4] = static_cast<char>(rawValue & 0xff);
+                const auto crc = panthera::adapters::liquidlevel::LiquidLevelModbusClient::modbusCrc(m_reply);
+                m_reply.append(static_cast<char>(crc & 0xff));
+                m_reply.append(static_cast<char>(crc >> 8));
+            }
+        }
+        return size;
+    }
+
+    qint64 readData(char* data, qint64 maxSize) override
+    {
+        const auto size = std::min<qint64>(maxSize, m_reply.size());
+        std::memcpy(data, m_reply.constData(), static_cast<size_t>(size));
+        m_reply.remove(0, static_cast<qsizetype>(size));
+        return size;
+    }
+
+private:
+    QByteArray m_reply;
+};
+
 }  // namespace
 
 class DeviceMonitorLimitTests final : public QObject {
@@ -108,6 +195,25 @@ private slots:
     void linearZeroStopsAtS1();
     void waterLoopThresholds_data();
     void waterLoopThresholds();
+    void waterLoopAdjustmentReachesMidpoint_data();
+    void waterLoopAdjustmentReachesMidpoint();
+    void manualPumpControls_data();
+    void manualPumpControls();
+    void manualPumpFlowFailureDoesNotStart_data();
+    void manualPumpFlowFailureDoesNotStart();
+    void manualSupplyToggleDoesNotMonitorLevel();
+    void supplyStartAutomaticallyCirculatesAtLowerBound();
+    void supplyStartDrainsOvershootBeforeCirculating();
+    void supplyStartAtHighLevelDoesNotStartSupply();
+    void supplyStartRetriesTransientLevelRead();
+    void supplyMonitoringRetriesTransientLevelRead();
+    void supplyStartStopsOnLevelReadFailure();
+    void waterLoopPumpCommandsStopBeforeStart();
+    void waterLoopPumpCommandsDoNotStartAfterStopFailure();
+    void waterLoopFlowFollowsLevelChanges();
+    void waterLoopPumpCommandsDoNotStartAfterFlowFailure_data();
+    void waterLoopPumpCommandsDoNotStartAfterFlowFailure();
+    void waterLoopStopDoesNotChangeFlow();
     void waterLoopMonitorUsesDedicatedThread();
     void emergencyStopReleaseDiscardsMotion_data();
     void emergencyStopReleaseDiscardsMotion();
@@ -663,22 +769,426 @@ void DeviceMonitorLimitTests::waterLoopThresholds_data()
 {
     QTest::addColumn<double>("levelCentimeters");
     QTest::addColumn<int>("expectedMode");
+    QTest::addColumn<double>("expectedFlowMlPerMin");
 
-    QTest::newRow("below-lower") << 12.9 << static_cast<int>(panthera::modules::WaterLoopPumpMode::SupplyOnly);
-    QTest::newRow("at-lower") << 13.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::Both);
-    QTest::newRow("inside-range") << 14.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::Both);
-    QTest::newRow("at-upper") << 15.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::Both);
-    QTest::newRow("above-upper") << 15.1 << static_cast<int>(panthera::modules::WaterLoopPumpMode::ReturnOnly);
+    QTest::newRow("empty-tank") << 0.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::SupplyOnly) << 400.0;
+    QTest::newRow("below-lower") << 11.9 << static_cast<int>(panthera::modules::WaterLoopPumpMode::SupplyOnly) << 400.0;
+    QTest::newRow("at-lower") << 12.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::Both) << 100.0;
+    QTest::newRow("inside-range") << 13.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::Both) << 100.0;
+    QTest::newRow("at-upper") << 14.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::Both) << 100.0;
+    QTest::newRow("above-upper") << 14.1 << static_cast<int>(panthera::modules::WaterLoopPumpMode::ReturnOnly) << 400.0;
+    QTest::newRow("invalid-negative") << -1.0 << static_cast<int>(panthera::modules::WaterLoopPumpMode::Stopped) << 0.0;
+}
+
+void DeviceMonitorLimitTests::waterLoopPumpCommandsStopBeforeStart()
+{
+    QVector<QString> commands;
+    const bool ok = panthera::modules::issueWaterLoopPumpCommands(
+        panthera::modules::WaterLoopPumpMode::ReturnOnly,
+        [&commands](int pumpIndex, bool run) {
+            commands.push_back(QStringLiteral("%1:%2").arg(pumpIndex).arg(run ? QStringLiteral("on") : QStringLiteral("off")));
+            return true;
+        },
+        [&commands](double flow) {
+            commands.push_back(QStringLiteral("flow:%1").arg(flow));
+            return true;
+        });
+
+    QVERIFY(ok);
+    QCOMPARE(commands, QVector<QString>({QStringLiteral("0:off"), QStringLiteral("flow:400"), QStringLiteral("1:on")}));
+}
+
+void DeviceMonitorLimitTests::waterLoopPumpCommandsDoNotStartAfterStopFailure()
+{
+    QVector<QString> commands;
+    const bool ok = panthera::modules::issueWaterLoopPumpCommands(
+        panthera::modules::WaterLoopPumpMode::ReturnOnly,
+        [&commands](int pumpIndex, bool run) {
+            commands.push_back(QStringLiteral("%1:%2").arg(pumpIndex).arg(run ? QStringLiteral("on") : QStringLiteral("off")));
+            return !(pumpIndex == 0 && !run);
+        },
+        [&commands](double flow) {
+            commands.push_back(QStringLiteral("flow:%1").arg(flow));
+            return true;
+        });
+
+    QVERIFY(!ok);
+    QCOMPARE(commands, QVector<QString>({QStringLiteral("0:off")}));
 }
 
 void DeviceMonitorLimitTests::waterLoopThresholds()
 {
     QFETCH(double, levelCentimeters);
     QFETCH(int, expectedMode);
+    QFETCH(double, expectedFlowMlPerMin);
 
-    QCOMPARE(
-        static_cast<int>(panthera::modules::waterLoopPumpModeForLevel(levelCentimeters)),
-        expectedMode);
+    const auto mode = panthera::modules::waterLoopPumpModeForLevel(levelCentimeters);
+    QCOMPARE(static_cast<int>(mode), expectedMode);
+    QCOMPARE(panthera::modules::waterLoopFlowMlPerMinForMode(mode), expectedFlowMlPerMin);
+}
+
+void DeviceMonitorLimitTests::waterLoopAdjustmentReachesMidpoint_data()
+{
+    using Mode = panthera::modules::WaterLoopPumpMode;
+    QTest::addColumn<int>("previousMode");
+    QTest::addColumn<double>("levelCentimeters");
+    QTest::addColumn<int>("expectedMode");
+    QTest::newRow("filling-at-12") << int(Mode::SupplyOnly) << 12.0 << int(Mode::SupplyOnly);
+    QTest::newRow("filling-below-13") << int(Mode::SupplyOnly) << 12.9 << int(Mode::SupplyOnly);
+    QTest::newRow("filling-reaches-13") << int(Mode::SupplyOnly) << 13.0 << int(Mode::Both);
+    QTest::newRow("filling-passes-13") << int(Mode::SupplyOnly) << 13.1 << int(Mode::Both);
+    QTest::newRow("filling-overshoots-upper") << int(Mode::SupplyOnly) << 14.1 << int(Mode::ReturnOnly);
+    QTest::newRow("draining-at-14") << int(Mode::ReturnOnly) << 14.0 << int(Mode::ReturnOnly);
+    QTest::newRow("draining-above-13") << int(Mode::ReturnOnly) << 13.1 << int(Mode::ReturnOnly);
+    QTest::newRow("draining-reaches-13") << int(Mode::ReturnOnly) << 13.0 << int(Mode::Both);
+    QTest::newRow("draining-passes-13") << int(Mode::ReturnOnly) << 12.9 << int(Mode::Both);
+    QTest::newRow("draining-overshoots-lower") << int(Mode::ReturnOnly) << 11.9 << int(Mode::SupplyOnly);
+    QTest::newRow("circulating-at-12") << int(Mode::Both) << 12.0 << int(Mode::Both);
+    QTest::newRow("circulating-at-14") << int(Mode::Both) << 14.0 << int(Mode::Both);
+    QTest::newRow("circulating-below-12") << int(Mode::Both) << 11.9 << int(Mode::SupplyOnly);
+    QTest::newRow("circulating-above-14") << int(Mode::Both) << 14.1 << int(Mode::ReturnOnly);
+    QTest::newRow("invalid-while-filling") << int(Mode::SupplyOnly) << -1.0 << int(Mode::Stopped);
+    QTest::newRow("invalid-while-draining") << int(Mode::ReturnOnly) << -1.0 << int(Mode::Stopped);
+}
+
+void DeviceMonitorLimitTests::waterLoopAdjustmentReachesMidpoint()
+{
+    using Mode = panthera::modules::WaterLoopPumpMode;
+    QFETCH(int, previousMode);
+    QFETCH(double, levelCentimeters);
+    QFETCH(int, expectedMode);
+    QCOMPARE(int(panthera::modules::waterLoopPumpModeForLevel(levelCentimeters, Mode(previousMode))), expectedMode);
+}
+
+void DeviceMonitorLimitTests::manualPumpControls_data()
+{
+    QTest::addColumn<int>("pumpIndex");
+    QTest::newRow("supply") << 0;
+    QTest::newRow("return") << 1;
+}
+
+void DeviceMonitorLimitTests::manualPumpControls()
+{
+    using Pump = panthera::adapters::waterpump::WaterPumpModbusClient;
+    QFETCH(int, pumpIndex);
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingPumpPort;
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+    const int otherIndex = 1 - pumpIndex;
+    const auto address = page.waterPumpAddress(pumpIndex);
+    const auto otherAddress = page.waterPumpAddress(otherIndex);
+
+    page.startManualWaterPump(pumpIndex);
+    QCOMPARE(pumpPort->frames, QVector<QByteArray>({Pump::buildSetFlowFrame(address, 400.0), Pump::buildStartFrame(address)}));
+    QVERIFY(page.m_manualWaterPumpRunning[static_cast<size_t>(pumpIndex)]);
+    QVERIFY(!page.m_manualWaterPumpRunning[static_cast<size_t>(otherIndex)]);
+    page.startManualWaterPump(otherIndex);
+    page.stopWaterPump(pumpIndex);
+    QVERIFY(!page.m_manualWaterPumpRunning[static_cast<size_t>(pumpIndex)]);
+    QVERIFY(page.m_manualWaterPumpRunning[static_cast<size_t>(otherIndex)]);
+    QCOMPARE(pumpPort->frames, QVector<QByteArray>({
+        Pump::buildSetFlowFrame(address, 400.0), Pump::buildStartFrame(address),
+        Pump::buildSetFlowFrame(otherAddress, 400.0), Pump::buildStartFrame(otherAddress),
+        Pump::buildStopFrame(address)
+    }));
+    QVERIFY(levelPort->frames.isEmpty());
+    QVERIFY(!page.m_waterLoopActive);
+    QVERIFY(!page.m_waterLoopMonitorThread->isMonitoring());
+    page.stopWaterPump(otherIndex);
+}
+
+void DeviceMonitorLimitTests::manualPumpFlowFailureDoesNotStart_data()
+{
+    manualPumpControls_data();
+}
+
+void DeviceMonitorLimitTests::manualPumpFlowFailureDoesNotStart()
+{
+    using Pump = panthera::adapters::waterpump::WaterPumpModbusClient;
+    QFETCH(int, pumpIndex);
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingPumpPort;
+    pumpPort->failWrites = true;
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+
+    page.startManualWaterPump(pumpIndex);
+    QCOMPARE(pumpPort->frames, QVector<QByteArray>({Pump::buildSetFlowFrame(page.waterPumpAddress(pumpIndex), 400.0)}));
+    QVERIFY(!page.m_manualWaterPumpRunning[static_cast<size_t>(pumpIndex)]);
+    QVERIFY(levelPort->frames.isEmpty());
+    QVERIFY(!page.m_waterLoopActive);
+    QVERIFY(!page.m_waterLoopMonitorThread->isMonitoring());
+}
+
+void DeviceMonitorLimitTests::manualSupplyToggleDoesNotMonitorLevel()
+{
+    using Pump = panthera::adapters::waterpump::WaterPumpModbusClient;
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingPumpPort;
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+    page.refreshWaterPumpUi();
+
+    page.m_supplyPumpToggleButton->click();
+    QVERIFY(page.m_manualWaterPumpRunning[0]);
+    QCOMPARE(page.m_supplyPumpToggleButton->text(), QStringLiteral("停止上水"));
+    QVERIFY(page.m_startWaterLoopButton->isEnabled());
+    QTest::qWait(1100);
+    QVERIFY(levelPort->frames.isEmpty());
+    QVERIFY(!page.m_waterLoopActive);
+    QVERIFY(!page.m_waterLoopMonitorThread->isMonitoring());
+    page.m_supplyPumpToggleButton->click();
+    QVERIFY(!page.m_manualWaterPumpRunning[0]);
+    QCOMPARE(page.m_supplyPumpToggleButton->text(), QStringLiteral("上水"));
+    QCOMPARE(pumpPort->frames, QVector<QByteArray>({
+        Pump::buildSetFlowFrame(0x03, 400.0), Pump::buildStartFrame(0x03), Pump::buildStopFrame(0x03)
+    }));
+}
+
+void DeviceMonitorLimitTests::supplyStartAutomaticallyCirculatesAtLowerBound()
+{
+    using Pump = panthera::adapters::waterpump::WaterPumpModbusClient;
+    using Mode = panthera::modules::WaterLoopPumpMode;
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingLevelPort;
+    levelPort->levels = {11.0, 12.0};
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+
+    page.refreshWaterPumpUi();
+    QVERIFY(page.m_supplyPumpStartButton->isEnabled());
+    page.m_supplyPumpStartButton->click();
+    QVERIFY(page.m_waterLoopActive);
+    QVERIFY(page.m_waterLoopMonitorThread->isMonitoring());
+    QVERIFY(page.m_supplyButtonWaitingForRange);
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::SupplyOnly);
+    QVERIFY(page.m_supplyPumpStopButton->isEnabled());
+    QVERIFY(pumpPort->frames.contains(Pump::buildSetFlowFrame(0x03, 400.0)));
+    QVERIFY(pumpPort->frames.contains(Pump::buildStartFrame(0x03)));
+    QCOMPARE(levelPort->frames.size(), 1);
+
+    page.pollWaterLoopLevel();
+    QCOMPARE(levelPort->frames.size(), 2);
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::Both);
+    QVERIFY(!page.m_supplyButtonWaitingForRange);
+    QVERIFY(pumpPort->frames.contains(Pump::buildSetFlowFrame(0x03, 100.0)));
+    QVERIFY(pumpPort->frames.contains(Pump::buildSetFlowFrame(0x02, 100.0)));
+    QVERIFY(pumpPort->frames.contains(Pump::buildStartFrame(0x02)));
+    QVERIFY(pumpPort->frames.indexOf(Pump::buildSetFlowFrame(0x02, 100.0))
+        < pumpPort->frames.indexOf(Pump::buildStartFrame(0x02)));
+
+    page.stopWaterPump(0);
+    QVERIFY(!page.m_waterLoopActive);
+    QVERIFY(!page.m_waterLoopMonitorThread->isMonitoring());
+    QVERIFY(pumpPort->frames.contains(Pump::buildStopFrame(0x03)));
+    QVERIFY(pumpPort->frames.contains(Pump::buildStopFrame(0x02)));
+}
+
+void DeviceMonitorLimitTests::supplyStartDrainsOvershootBeforeCirculating()
+{
+    using Pump = panthera::adapters::waterpump::WaterPumpModbusClient;
+    using Mode = panthera::modules::WaterLoopPumpMode;
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingLevelPort;
+    levelPort->levels = {11.0, 17.0, 14.0, 13.0};
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+
+    page.startWaterPump(0);
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::SupplyOnly);
+    page.pollWaterLoopLevel();
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::ReturnOnly);
+    QVERIFY(!page.m_supplyButtonWaitingForRange);
+    const int supplyStopIndex = pumpPort->frames.lastIndexOf(Pump::buildStopFrame(0x03));
+    const int returnStartIndex = pumpPort->frames.indexOf(Pump::buildStartFrame(0x02));
+    QVERIFY(supplyStopIndex > pumpPort->frames.indexOf(Pump::buildStartFrame(0x03)));
+    QVERIFY(returnStartIndex > supplyStopIndex);
+    QVERIFY(pumpPort->frames.indexOf(Pump::buildSetFlowFrame(0x02, 400.0)) < returnStartIndex);
+
+    page.pollWaterLoopLevel();
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::ReturnOnly);
+    QCOMPARE(pumpPort->frames.lastIndexOf(Pump::buildStartFrame(0x03)),
+             pumpPort->frames.indexOf(Pump::buildStartFrame(0x03)));
+    page.pollWaterLoopLevel();
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::Both);
+    QVERIFY(pumpPort->frames.lastIndexOf(Pump::buildStartFrame(0x03)) > returnStartIndex);
+    page.stopWaterLoop();
+}
+
+void DeviceMonitorLimitTests::supplyStartAtHighLevelDoesNotStartSupply()
+{
+    using Pump = panthera::adapters::waterpump::WaterPumpModbusClient;
+    using Mode = panthera::modules::WaterLoopPumpMode;
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingLevelPort;
+    levelPort->levels = {17.0};
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+
+    page.startWaterPump(0);
+    QVERIFY(page.m_waterLoopActive);
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::ReturnOnly);
+    QVERIFY(!page.m_supplyButtonWaitingForRange);
+    QVERIFY(!pumpPort->frames.contains(Pump::buildStartFrame(0x03)));
+    QVERIFY(pumpPort->frames.contains(Pump::buildStartFrame(0x02)));
+    page.stopWaterLoop();
+}
+
+void DeviceMonitorLimitTests::supplyStartRetriesTransientLevelRead()
+{
+    using Mode = panthera::modules::WaterLoopPumpMode;
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingLevelPort;
+    levelPort->levels = {-1.0, 11.0};
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+
+    page.startWaterPump(0);
+    QVERIFY(page.m_waterLoopActive);
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::SupplyOnly);
+    QCOMPARE(levelPort->frames.size(), 2);
+    QVERIFY(page.m_waterPumpLogEdit->toPlainText().contains(QStringLiteral("启动前液位首次读取失败（液位传感器未返回响应")));
+    page.stopWaterLoop();
+}
+
+void DeviceMonitorLimitTests::supplyMonitoringRetriesTransientLevelRead()
+{
+    using Mode = panthera::modules::WaterLoopPumpMode;
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingLevelPort;
+    levelPort->levels = {11.0, -1.0, 0.4};
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+
+    page.startWaterPump(0);
+    page.pollWaterLoopLevel();
+    QVERIFY(page.m_waterLoopActive);
+    QCOMPARE(page.m_waterLoopPumpMode, Mode::SupplyOnly);
+    QCOMPARE(levelPort->frames.size(), 3);
+    QVERIFY(page.m_waterPumpLogEdit->toPlainText().contains(QStringLiteral("液位首次读取失败（液位传感器未返回响应")));
+    page.stopWaterLoop();
+}
+
+void DeviceMonitorLimitTests::supplyStartStopsOnLevelReadFailure()
+{
+    using Pump = panthera::adapters::waterpump::WaterPumpModbusClient;
+    MonitorFixture fixture;
+    auto& page = fixture.page;
+    auto* pumpPort = new RecordingPumpPort;
+    auto* levelPort = new RecordingLevelPort;
+    levelPort->levels = {11.0};
+    page.m_waterPumpClient.m_serialPort.reset(pumpPort);
+    page.m_liquidLevelClient.m_serialPort.reset(levelPort);
+
+    page.startWaterPump(0);
+    QVERIFY(page.m_waterLoopActive);
+    page.pollWaterLoopLevel();
+    QVERIFY(!page.m_waterLoopActive);
+    QVERIFY(!page.m_waterLoopMonitorThread->isMonitoring());
+    QVERIFY(!page.m_supplyButtonWaitingForRange);
+    QCOMPARE(levelPort->frames.size(), 3);
+    QVERIFY(pumpPort->frames.lastIndexOf(Pump::buildStopFrame(0x03))
+        > pumpPort->frames.indexOf(Pump::buildStartFrame(0x03)));
+}
+
+void DeviceMonitorLimitTests::waterLoopFlowFollowsLevelChanges()
+{
+    using namespace panthera::modules;
+    QVector<QString> commands;
+    auto previousMode = WaterLoopPumpMode::Stopped;
+    for (double level : {11.9, 12.0, 12.9, 13.0, 14.0, 14.1, 14.0, 13.1, 13.0, 11.9}) {
+        const auto mode = waterLoopPumpModeForLevel(level, previousMode);
+        if (mode == previousMode) {
+            continue;
+        }
+        QVERIFY(issueWaterLoopPumpCommands(mode,
+            [&commands](int pumpIndex, bool run) {
+                commands.push_back(QStringLiteral("%1:%2").arg(pumpIndex).arg(run ? QStringLiteral("on") : QStringLiteral("off")));
+                return true;
+            },
+            [&commands](double flow) {
+                commands.push_back(QStringLiteral("flow:%1").arg(flow));
+                return true;
+            }));
+        previousMode = mode;
+    }
+
+    QCOMPARE(commands, QVector<QString>({
+        QStringLiteral("1:off"), QStringLiteral("flow:400"), QStringLiteral("0:on"),
+        QStringLiteral("flow:100"), QStringLiteral("1:on"), QStringLiteral("0:on"),
+        QStringLiteral("0:off"), QStringLiteral("flow:400"), QStringLiteral("1:on"),
+        QStringLiteral("flow:100"), QStringLiteral("1:on"), QStringLiteral("0:on"),
+        QStringLiteral("1:off"), QStringLiteral("flow:400"), QStringLiteral("0:on")
+    }));
+}
+
+void DeviceMonitorLimitTests::waterLoopPumpCommandsDoNotStartAfterFlowFailure_data()
+{
+    QTest::addColumn<double>("levelCentimeters");
+    QTest::newRow("supply") << 11.9;
+    QTest::newRow("circulation") << 13.0;
+    QTest::newRow("return") << 14.1;
+}
+
+void DeviceMonitorLimitTests::waterLoopPumpCommandsDoNotStartAfterFlowFailure()
+{
+    QFETCH(double, levelCentimeters);
+    bool pumpStarted = false;
+    int flowAttempts = 0;
+    const bool ok = panthera::modules::issueWaterLoopPumpCommands(
+        panthera::modules::waterLoopPumpModeForLevel(levelCentimeters),
+        [&pumpStarted](int, bool run) {
+            pumpStarted = pumpStarted || run;
+            return true;
+        },
+        [&flowAttempts](double) {
+            ++flowAttempts;
+            return false;
+        });
+
+    QVERIFY(!ok);
+    QVERIFY(!pumpStarted);
+    QCOMPARE(flowAttempts, 1);
+}
+
+void DeviceMonitorLimitTests::waterLoopStopDoesNotChangeFlow()
+{
+    QVector<int> stoppedPumps;
+    bool flowChanged = false;
+    const bool ok = panthera::modules::issueWaterLoopPumpCommands(
+        panthera::modules::WaterLoopPumpMode::Stopped,
+        [&stoppedPumps](int pumpIndex, bool run) {
+            if (run) {
+                return false;
+            }
+            stoppedPumps.push_back(pumpIndex);
+            return true;
+        },
+        [&flowChanged](double) {
+            flowChanged = true;
+            return true;
+        });
+
+    QVERIFY(ok);
+    QCOMPARE(stoppedPumps, QVector<int>({0, 1}));
+    QVERIFY(!flowChanged);
 }
 
 void DeviceMonitorLimitTests::waterLoopMonitorUsesDedicatedThread()

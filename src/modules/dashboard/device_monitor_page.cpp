@@ -79,15 +79,9 @@ constexpr int kThreeAxisLinearZeroToleranceSteps = 500;
 constexpr int kThreeAxisSwingZeroToleranceSteps = 20;
 constexpr int kThreeAxisZeroPollIntervalMs = 100;
 constexpr int kThreeAxisZeroTimeoutMs = 120000;
-constexpr int kTank2FillPollIntervalMs = 1000;
 constexpr int kTemperatureRealtimeIntervalMs = 2000;
-constexpr double kTank2FillDefaultTargetCentimeters = 30.0;
-constexpr double kTank2FillMaximumTargetCentimeters = 43.0;
-// The dashboard's automatic water-loop mode uses a deliberately lower,
-// loop-only speed.  Keep the tank-fill speed and all manual pump paths
-// independent so this change does not alter other workflows.
-constexpr double kWaterLoopFlowMlPerMin = 100.0;
-constexpr double kTank2FillFlowMlPerMin = 350.0;
+constexpr double kManualWaterPumpFlowMlPerMin = 400.0;
+constexpr unsigned long kWaterLoopLevelRetryDelayMs = 100;
 constexpr const char* kSharedRs485PortName = "COM3";
 constexpr int kSharedRs485BaudRate = 9600;
 constexpr const char* kPowerAmplifierPortName = "COM5";
@@ -663,8 +657,6 @@ DeviceMonitorPage::DeviceMonitorPage(
     m_robotPhysicalDragPollTimer.setTimerType(Qt::PreciseTimer);
     m_robotPhysicalDragPollTimer.setInterval(kRobotPhysicalDragButtonPollIntervalMs);
     connect(&m_robotPhysicalDragPollTimer, &QTimer::timeout, this, &DeviceMonitorPage::pollRobotArmPhysicalDragButton);
-    m_tank2FillTimer.setInterval(kTank2FillPollIntervalMs);
-    connect(&m_tank2FillTimer, &QTimer::timeout, this, &DeviceMonitorPage::pollTank2FillLevel);
     m_waterLoopMonitorThread = std::make_unique<WaterLoopMonitorThread>(
         this,
         [this]() { pollWaterLoopLevel(); },
@@ -888,27 +880,18 @@ QWidget* DeviceMonitorPage::createWaterLoopControlCard()
     serialLayout->addWidget(m_waterPumpConnectionButton, 1, 2);
     layout->addLayout(serialLayout);
 
-    auto* tank2FillLayout = new QGridLayout();
-    tank2FillLayout->setHorizontalSpacing(8);
-    tank2FillLayout->setVerticalSpacing(8);
-    tank2FillLayout->setColumnStretch(1, 1);
-    m_tank2FillTargetLevelSpin = new QDoubleSpinBox(groupBox);
-    m_tank2FillTargetLevelSpin->setRange(0.0, kTank2FillMaximumTargetCentimeters);
-    m_tank2FillTargetLevelSpin->setDecimals(1);
-    m_tank2FillTargetLevelSpin->setSingleStep(1.0);
-    m_tank2FillTargetLevelSpin->setValue(kTank2FillDefaultTargetCentimeters);
-    m_tank2FillTargetLevelSpin->setSuffix(QStringLiteral(" cm"));
-    m_tank2FillTargetLevelSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    m_tank2FillButton = new QPushButton(QStringLiteral("上水"), groupBox);
-    tank2FillLayout->addWidget(new QLabel(QStringLiteral("上水目标"), groupBox), 0, 0);
-    tank2FillLayout->addWidget(m_tank2FillTargetLevelSpin, 0, 1);
-    tank2FillLayout->addWidget(m_tank2FillButton, 0, 2);
-    layout->addLayout(tank2FillLayout);
-    m_waterPumpCommandWidgets.push_back(m_tank2FillButton);
+    auto* supplyPumpLayout = new QHBoxLayout();
+    supplyPumpLayout->addWidget(new QLabel(QStringLiteral("手动上水 · 400 mL/min"), groupBox));
+    m_supplyPumpToggleButton = new QPushButton(QStringLiteral("上水"), groupBox);
+    m_supplyPumpToggleButton->setToolTip(QStringLiteral("以 400 mL/min 启停抽入水泵（03），不读取液位"));
+    supplyPumpLayout->addWidget(m_supplyPumpToggleButton);
+    layout->addLayout(supplyPumpLayout);
+    m_waterPumpCommandWidgets.push_back(m_supplyPumpToggleButton);
 
     auto* loopButtonsLayout = new QHBoxLayout();
     loopButtonsLayout->setSpacing(8);
     m_startWaterLoopButton = new QPushButton(QStringLiteral("启动循环"), groupBox);
+    m_startWaterLoopButton->setToolTip(QStringLiteral("每秒读取液位：低于 12 cm 以 400 mL/min 补水到 13 cm，高于 14 cm 以 400 mL/min 排水到 13 cm，其余时间两泵以 100 mL/min 循环"));
     m_stopWaterLoopButton = new QPushButton(QStringLiteral("停止循环"), groupBox);
     loopButtonsLayout->addWidget(m_startWaterLoopButton, 1);
     loopButtonsLayout->addWidget(m_stopWaterLoopButton, 1);
@@ -931,6 +914,15 @@ QWidget* DeviceMonitorPage::createWaterLoopControlCard()
         nameLabel->setStyleSheet(QStringLiteral("QLabel { font-weight: 700; }"));
         auto* startButton = new QPushButton(QStringLiteral("启动"), groupBox);
         auto* stopButton = new QPushButton(QStringLiteral("停止"), groupBox);
+        if (index == 0) {
+            startButton->setToolTip(QStringLiteral("启动抽入水泵并每秒监测液位；进入 12–14 cm 后自动循环，超过 14 cm 自动排水"));
+            stopButton->setToolTip(QStringLiteral("停止抽入水泵或自动水循环"));
+            m_supplyPumpStartButton = startButton;
+            m_supplyPumpStopButton = stopButton;
+        } else {
+            startButton->setToolTip(QStringLiteral("以 400 mL/min 单独启动%1，不读取液位").arg(waterPumpName(index)));
+            stopButton->setToolTip(QStringLiteral("单独停止%1").arg(waterPumpName(index)));
+        }
         pumpLayout->addWidget(nameLabel, row, 0);
         pumpLayout->addWidget(startButton, row, 1);
         pumpLayout->addWidget(stopButton, row, 2);
@@ -988,7 +980,7 @@ QWidget* DeviceMonitorPage::createWaterLoopControlCard()
 
     connect(m_waterPumpRefreshPortsButton, &QPushButton::clicked, this, &DeviceMonitorPage::refreshWaterPumpSerialPorts);
     connect(m_waterPumpConnectionButton, &QPushButton::clicked, this, &DeviceMonitorPage::toggleWaterPumpConnection);
-    connect(m_tank2FillButton, &QPushButton::clicked, this, &DeviceMonitorPage::toggleTank2Fill);
+    connect(m_supplyPumpToggleButton, &QPushButton::clicked, this, &DeviceMonitorPage::toggleSupplyPump);
     connect(m_startWaterLoopButton, &QPushButton::clicked, this, &DeviceMonitorPage::startWaterLoop);
     connect(m_stopWaterLoopButton, &QPushButton::clicked, this, &DeviceMonitorPage::stopWaterLoop);
     connect(robotForwardButton, &QPushButton::clicked, this, &DeviceMonitorPage::startRobotPumpForward);
@@ -1819,6 +1811,9 @@ void DeviceMonitorPage::disconnectRobotArm()
 {
     m_robotArmSafetyWallTimer.stop();
     resetRobotArmPhysicalDragButtonState();
+    if (m_robotAlarmManager != nullptr) {
+        m_robotAlarmManager->cancelRobotEnableConfirmation();
+    }
     if (m_robotArmClient.isConnected() && m_robotEnabled) {
         QString ignoredError;
         m_robotArmClient.stopScript(&ignoredError);
@@ -1897,10 +1892,13 @@ bool DeviceMonitorPage::confirmRobotArmEnableState(const QString& enableCommand)
         const QString detail = !modeResult.ok()
             ? (modeError.isEmpty() ? modeResult.protocolError : modeError)
             : (alarmError.isEmpty() ? alarmResult.protocolError : alarmError);
-        setRobotArmStatus(QStringLiteral("%1 已返回成功，但无法确认机器人实际使能状态；上位机保持 OFF。%2")
+        setRobotArmStatus(QStringLiteral("%1 已返回成功，正在等待控制器确认实际使能状态；当前保持 OFF。%2")
                               .arg(enableCommand, detail));
         if (m_robotAlarmManager != nullptr) {
-            QTimer::singleShot(0, m_robotAlarmManager, &adapters::dobot::DobotAlarmManager::pollNow);
+            // Register the explicit operator action even when this first
+            // readback is too early. Normal alarm polling will complete the
+            // confirmation when the controller reaches RobotMode=5.
+            m_robotAlarmManager->notifyRobotEnabledByOperator();
         }
         return false;
     }
@@ -1916,22 +1914,18 @@ bool DeviceMonitorPage::confirmRobotArmEnableState(const QString& enableCommand)
 
     if (!enabled) {
         setRobotArmStatus(QStringLiteral(
-                              "%1 已返回成功，但机器人实际未使能：RobotMode=%2（%3），GetErrorID=%4；上位机保持 OFF。")
+                              "%1 已返回成功，正在等待机器人完成使能：RobotMode=%2（%3），GetErrorID=%4；确认前拖拽保持禁用。")
                               .arg(enableCommand)
                               .arg(robotMode)
                               .arg(robotModeName(robotMode))
                               .arg(alarmPayload));
         if (m_robotAlarmManager != nullptr) {
-            QTimer::singleShot(0, m_robotAlarmManager, &adapters::dobot::DobotAlarmManager::pollNow);
+            m_robotAlarmManager->notifyRobotEnabledByOperator();
         }
         return false;
     }
-
-    // Only now may the alarm manager release its post-reset motion interlock.
-    // The manager performs one more RobotMode()/GetErrorID() read before it
-    // marks the reset sequence complete.
     if (m_robotAlarmManager != nullptr) {
-        QTimer::singleShot(0, m_robotAlarmManager, &adapters::dobot::DobotAlarmManager::notifyRobotEnabledByOperator);
+        m_robotAlarmManager->notifyRobotEnabledByOperator();
     }
     return true;
 }
@@ -2144,6 +2138,9 @@ void DeviceMonitorPage::enableRobotArm()
 
 void DeviceMonitorPage::disableRobotArm()
 {
+    if (m_robotAlarmManager != nullptr) {
+        m_robotAlarmManager->cancelRobotEnableConfirmation();
+    }
     if (!m_robotArmClient.isConnected()) {
         m_robotEnabled = false;
         resetRobotArmPhysicalDragButtonState();
@@ -5889,8 +5886,10 @@ void DeviceMonitorPage::setSharedRs485DisconnectedStatus(const QString& source)
     if (m_waterLoopActive) {
         stopWaterLoop();
     }
-    if (m_tank2FillActive) {
-        stopTank2Fill(false, QStringLiteral("485 总线断开"));
+    for (int index = 0; index < 2; ++index) {
+        if (m_manualWaterPumpRunning[static_cast<size_t>(index)]) {
+            stopWaterPump(index);
+        }
     }
     closeSharedRs485Clients();
     const QString message = QStringLiteral("%1：485 总线已断开：%2 @ %3 bps。")
@@ -6598,15 +6597,15 @@ void DeviceMonitorPage::refreshWaterPumpUi()
             widget->setEnabled(connected && !m_waterLoopActive);
         }
     }
-    if (m_tank2FillTargetLevelSpin != nullptr) {
-        m_tank2FillTargetLevelSpin->setEnabled(!m_tank2FillActive && !m_waterLoopActive);
+    if (m_supplyPumpToggleButton != nullptr) {
+        m_supplyPumpToggleButton->setEnabled(connected && !m_waterLoopActive);
+        m_supplyPumpToggleButton->setText(m_manualWaterPumpRunning[0] ? QStringLiteral("停止上水") : QStringLiteral("上水"));
     }
-    if (m_tank2FillButton != nullptr) {
-        m_tank2FillButton->setEnabled(connected && !m_waterLoopActive);
-        m_tank2FillButton->setText(m_tank2FillActive ? QStringLiteral("停止上水") : QStringLiteral("上水"));
+    if (m_supplyPumpStopButton != nullptr) {
+        m_supplyPumpStopButton->setEnabled(connected && m_waterLoopActive);
     }
     if (m_startWaterLoopButton != nullptr) {
-        m_startWaterLoopButton->setEnabled(connected && !m_tank2FillActive && !m_waterLoopActive);
+        m_startWaterLoopButton->setEnabled(connected && !m_waterLoopActive);
     }
     if (m_stopWaterLoopButton != nullptr) {
         m_stopWaterLoopButton->setEnabled(m_waterLoopActive);
@@ -6856,11 +6855,38 @@ void DeviceMonitorPage::readWaterPumpRealtimeRunDuration(int pumpIndex)
 
 void DeviceMonitorPage::startWaterPump(int pumpIndex)
 {
+    if (pumpIndex == 0) {
+        if (m_waterLoopActive) {
+            setWaterPumpStatus(QStringLiteral("液位自动水循环已经运行"), true);
+            return;
+        }
+        m_supplyButtonWaitingForRange = true;
+        startWaterLoop();
+        return;
+    }
+    startManualWaterPump(pumpIndex);
+}
+
+void DeviceMonitorPage::startManualWaterPump(int pumpIndex)
+{
+    if (m_waterLoopActive) {
+        setWaterPumpStatus(QStringLiteral("请先停止水循环，再单独启动水泵"), false);
+        return;
+    }
     if (!ensureWaterPumpConnection()) {
         return;
     }
 
     QString errorMessage;
+    QString flowResponse;
+    if (!setWaterPumpFlowValue(pumpIndex, kManualWaterPumpFlowMlPerMin, &flowResponse, &errorMessage)) {
+        setWaterPumpStatus(QStringLiteral("%1（%2）流速设置为 %3 mL/min 失败：%4")
+                               .arg(waterPumpName(pumpIndex), waterPumpAddressText(pumpIndex))
+                               .arg(kManualWaterPumpFlowMlPerMin, 0, 'f', 1)
+                               .arg(errorMessage),
+                           false);
+        return;
+    }
     QByteArray response;
     if (!m_waterPumpClient.startPump(waterPumpAddress(pumpIndex), &errorMessage, &response)) {
         setWaterPumpStatus(QStringLiteral("%1（%2）启动失败：%3")
@@ -6868,14 +6894,25 @@ void DeviceMonitorPage::startWaterPump(int pumpIndex)
                            false);
         return;
     }
-    setWaterPumpStatus(QStringLiteral("%1（%2）启动成功，响应 %3")
-                           .arg(waterPumpName(pumpIndex), waterPumpAddressText(pumpIndex),
-                                waterPumpResponseText(response)),
+    m_manualWaterPumpRunning[static_cast<size_t>(pumpIndex)] = true;
+    refreshWaterPumpUi();
+    setWaterPumpStatus(QStringLiteral("%1（%2）手动启动成功，流速 %3 mL/min；流速响应 %4；启动响应 %5")
+                           .arg(waterPumpName(pumpIndex), waterPumpAddressText(pumpIndex))
+                           .arg(kManualWaterPumpFlowMlPerMin, 0, 'f', 1)
+                           .arg(flowResponse, waterPumpResponseText(response)),
                        true);
 }
 
 void DeviceMonitorPage::stopWaterPump(int pumpIndex)
 {
+    if (m_waterLoopActive) {
+        if (pumpIndex == 0) {
+            stopWaterLoop();
+        } else {
+            setWaterPumpStatus(QStringLiteral("请先停止水循环，再单独停止抽回水泵"), false);
+        }
+        return;
+    }
     if (!ensureWaterPumpConnection()) {
         return;
     }
@@ -6888,6 +6925,8 @@ void DeviceMonitorPage::stopWaterPump(int pumpIndex)
                            false);
         return;
     }
+    m_manualWaterPumpRunning[static_cast<size_t>(pumpIndex)] = false;
+    refreshWaterPumpUi();
     setWaterPumpStatus(QStringLiteral("%1（%2）停止成功，响应 %3")
                            .arg(waterPumpName(pumpIndex), waterPumpAddressText(pumpIndex),
                                 waterPumpResponseText(response)),
@@ -6914,178 +6953,13 @@ void DeviceMonitorPage::setWaterPumpClockwise(int pumpIndex)
                        true);
 }
 
-void DeviceMonitorPage::toggleTank2Fill()
+void DeviceMonitorPage::toggleSupplyPump()
 {
-    if (m_tank2FillActive) {
-        stopTank2Fill(false, QStringLiteral("手动停止"));
-        return;
+    if (m_manualWaterPumpRunning[0]) {
+        stopWaterPump(0);
+    } else {
+        startManualWaterPump(0);
     }
-    if (m_waterLoopActive) {
-        setWaterPumpStatus(QStringLiteral("上水失败：请先停止液位自动水循环"), false);
-        return;
-    }
-    if (m_tank2FillTargetLevelSpin == nullptr) {
-        setWaterPumpStatus(QStringLiteral("上水失败：目标液位输入框未初始化"), false);
-        return;
-    }
-
-    const double target = m_tank2FillTargetLevelSpin->value();
-    if (target <= 0.0 || target > kTank2FillMaximumTargetCentimeters) {
-        setWaterPumpStatus(QStringLiteral("上水失败：目标液位需在 0-%1 cm 内")
-                               .arg(kTank2FillMaximumTargetCentimeters, 0, 'f', 1),
-                           false);
-        return;
-    }
-
-    QString errorMessage;
-    if (!ensureWaterPumpConnection()) {
-        setWaterPumpStatus(QStringLiteral("上水失败：03 抽入水泵 485 未连接"), false);
-        return;
-    }
-
-    QString flowResponseText;
-    if (!setWaterPumpFlowValue(0, kTank2FillFlowMlPerMin, &flowResponseText, &errorMessage)) {
-        setWaterPumpStatus(QStringLiteral("上水失败：03 抽入水泵流速设置为 %1 mL/min 失败：%2")
-                               .arg(kTank2FillFlowMlPerMin, 0, 'f', 1)
-                               .arg(errorMessage),
-                           false);
-        return;
-    }
-    setWaterPumpStatus(QStringLiteral("上水准备：03 抽入水泵流速已设置为 %1 mL/min，流速响应 %2")
-                           .arg(kTank2FillFlowMlPerMin, 0, 'f', 1)
-                           .arg(flowResponseText),
-                       true);
-
-    if (!ensureLiquidLevelConnection()) {
-        setWaterPumpStatus(QStringLiteral("上水失败：液位传感器 01 未连接"), false);
-        return;
-    }
-
-    QByteArray levelResponse;
-    double currentLevel = 0.0;
-    if (!m_liquidLevelClient.readLevelMillimeters(
-            panthera::adapters::liquidlevel::LiquidLevelModbusClient::kDefaultAddress,
-            &currentLevel,
-            &errorMessage,
-            &levelResponse)) {
-        setWaterPumpStatus(QStringLiteral("上水失败：读取液位传感器 01 失败：%1").arg(errorMessage), false);
-        setLiquidLevelStatus(QStringLiteral("上水前读取液位失败：%1").arg(errorMessage), false);
-        return;
-    }
-
-    setLiquidLevelStatus(QStringLiteral("上水前液位：%1 cm，目标：%2 cm\n地址：01，响应：%3")
-                             .arg(currentLevel, 0, 'f', 1)
-                             .arg(target, 0, 'f', 1)
-                             .arg(panthera::adapters::liquidlevel::LiquidLevelModbusClient::frameToHex(levelResponse)),
-                         true);
-    if (currentLevel >= target) {
-        setWaterPumpStatus(QStringLiteral("无需上水：03 抽入水泵流速已设置为 %1 mL/min；水箱2当前液位 %2 cm 已达到目标 %3 cm")
-                               .arg(kTank2FillFlowMlPerMin, 0, 'f', 1)
-                               .arg(currentLevel, 0, 'f', 1)
-                               .arg(target, 0, 'f', 1),
-                           true);
-        return;
-    }
-
-    if (!ensureWaterPumpConnection()) {
-        setWaterPumpStatus(QStringLiteral("上水失败：03 抽入水泵 485 未连接"), false);
-        return;
-    }
-
-    QByteArray startResponse;
-    if (!m_waterPumpClient.startPump(
-            panthera::adapters::waterpump::WaterPumpModbusClient::kSupplyPumpAddress,
-            &errorMessage,
-            &startResponse)) {
-        setWaterPumpStatus(QStringLiteral("上水失败：03 抽入水泵启动失败：%1").arg(errorMessage), false);
-        return;
-    }
-
-    m_tank2FillTargetLevelCentimeters = target;
-    m_tank2FillActive = true;
-    m_tank2FillTimer.start();
-    refreshWaterPumpUi();
-    setWaterPumpStatus(QStringLiteral("上水已启动：03 抽入水泵流速 %1 mL/min，从水箱1向水箱2注水，当前 %2 cm，目标 %3 cm；流速响应 %4；启动响应 %5")
-                           .arg(kTank2FillFlowMlPerMin, 0, 'f', 1)
-                           .arg(currentLevel, 0, 'f', 1)
-                           .arg(target, 0, 'f', 1)
-                           .arg(flowResponseText)
-                           .arg(waterPumpResponseText(startResponse)),
-                       true);
-}
-
-void DeviceMonitorPage::pollTank2FillLevel()
-{
-    if (!m_tank2FillActive) {
-        m_tank2FillTimer.stop();
-        return;
-    }
-
-    if (!ensureLiquidLevelConnection()) {
-        stopTank2Fill(false, QStringLiteral("液位传感器 01 连接失败"));
-        return;
-    }
-
-    QString errorMessage;
-    QByteArray response;
-    double currentLevel = 0.0;
-    if (!m_liquidLevelClient.readLevelMillimeters(
-            panthera::adapters::liquidlevel::LiquidLevelModbusClient::kDefaultAddress,
-            &currentLevel,
-            &errorMessage,
-            &response)) {
-        stopTank2Fill(false, QStringLiteral("读取液位传感器 01 失败：%1").arg(errorMessage));
-        setLiquidLevelStatus(QStringLiteral("上水中读取液位失败：%1").arg(errorMessage), false);
-        return;
-    }
-
-    setLiquidLevelStatus(QStringLiteral("上水中液位：%1 cm，目标：%2 cm\n地址：01，响应：%3")
-                             .arg(currentLevel, 0, 'f', 1)
-                             .arg(m_tank2FillTargetLevelCentimeters, 0, 'f', 1)
-                             .arg(panthera::adapters::liquidlevel::LiquidLevelModbusClient::frameToHex(response)),
-                         true);
-
-    if (currentLevel >= m_tank2FillTargetLevelCentimeters) {
-        stopTank2Fill(true, QStringLiteral("当前液位 %1 cm 已达到目标 %2 cm")
-                                .arg(currentLevel, 0, 'f', 1)
-                                .arg(m_tank2FillTargetLevelCentimeters, 0, 'f', 1));
-        return;
-    }
-
-    setWaterPumpStatus(QStringLiteral("上水中：水箱2液位 %1 / %2 cm，03 抽入水泵运行中")
-                           .arg(currentLevel, 0, 'f', 1)
-                           .arg(m_tank2FillTargetLevelCentimeters, 0, 'f', 1),
-                       true);
-}
-
-void DeviceMonitorPage::stopTank2Fill(bool reachedTarget, const QString& reason)
-{
-    const bool wasActive = m_tank2FillActive;
-    m_tank2FillTimer.stop();
-    m_tank2FillActive = false;
-    refreshWaterPumpUi();
-
-    QString errorMessage;
-    if (!openSharedRs485ForWaterPump(&errorMessage)) {
-        setWaterPumpStatus(QStringLiteral("上水停止失败：无法切回水泵 485，03 抽入水泵未确认停止：%1").arg(errorMessage), false);
-        return;
-    }
-
-    QByteArray response;
-    if (!m_waterPumpClient.stopPump(
-            panthera::adapters::waterpump::WaterPumpModbusClient::kSupplyPumpAddress,
-            &errorMessage,
-            &response)) {
-        setWaterPumpStatus(QStringLiteral("上水停止失败：03 抽入水泵停止失败：%1").arg(errorMessage), false);
-        return;
-    }
-
-    const QString action = reachedTarget ? QStringLiteral("上水完成") : QStringLiteral("上水已停止");
-    const QString detail = reason.trimmed().isEmpty() ? QString() : QStringLiteral("：%1").arg(reason.trimmed());
-    setWaterPumpStatus(QStringLiteral("%1%2，03 抽入水泵已停止，响应 %3")
-                           .arg(action, detail,
-                                waterPumpResponseText(response)),
-                       reachedTarget || wasActive);
 }
 
 void DeviceMonitorPage::startWaterLoop()
@@ -7096,70 +6970,52 @@ void DeviceMonitorPage::startWaterLoop()
         setWaterPumpStatus(QStringLiteral("液位自动水循环已经运行"), true);
         return;
     }
-    if (m_tank2FillActive) {
-        setWaterPumpStatus(QStringLiteral("启动循环失败：请先停止当前上水流程"), false);
+    const auto failStart = [this](const QString& reason) {
+        stopWaterLoop();
+        setWaterPumpStatus(QStringLiteral("启动循环失败：%1；已执行停泵，执行结果见前述日志").arg(reason), false);
+    };
+    // Supply may already be running from manual control. Stop it
+    // before the flow queries and sensor read so an initialization failure
+    // cannot leave unmonitored inflow running.
+    QStringList initialStopResponses;
+    QStringList initialStopFailures;
+    if (!applyWaterLoopPumpMode(WaterLoopPumpMode::Stopped, &initialStopResponses, &initialStopFailures)) {
+        failStart(QStringLiteral("初始化停泵未全部成功：%1").arg(initialStopFailures.join(QStringLiteral("；"))));
         return;
     }
-    if (!ensureWaterPumpConnection()) {
-        return;
-    }
-
     QStringList previousFlowFailures;
-    if (!captureWaterLoopPumpFlows(&previousFlowFailures)) {
-        setWaterPumpStatus(QStringLiteral("启动循环失败：无法读取 02/03 循环前流速：%1")
+    const bool previousFlowsRead = captureWaterLoopPumpFlows(&previousFlowFailures);
+    if (!previousFlowsRead && !previousFlowFailures.isEmpty()) {
+        setWaterPumpStatus(QStringLiteral("循环启动提示：读取 02/03 循环前流速失败，继续启动循环：%1")
                                .arg(previousFlowFailures.join(QStringLiteral("；"))),
-                           false);
-        return;
-    }
-
-    QStringList flowResponses;
-    QStringList flowFailures;
-    if (!applySharedWaterPumpFlow(kWaterLoopFlowMlPerMin, &flowResponses, &flowFailures)) {
-        QStringList restoreResponses;
-        QStringList restoreFailures;
-        restoreWaterLoopPumpFlows(&restoreResponses, &restoreFailures);
-        if (!restoreFailures.isEmpty()) {
-            flowFailures.append(restoreFailures);
-        }
-        setWaterPumpStatus(QStringLiteral("启动循环失败：02/03 流速未全部设置为 %1 mL/min：%2")
-                               .arg(kWaterLoopFlowMlPerMin, 0, 'f', 1)
-                               .arg(flowFailures.join(QStringLiteral("；"))),
-                           false);
-        return;
+                           true);
     }
 
     double currentLevel = 0.0;
     QByteArray levelResponse;
     QString errorMessage;
-    if (!readWaterLoopLevel(&currentLevel, &levelResponse, &errorMessage)) {
-        QStringList restoreResponses;
-        QStringList restoreFailures;
-        restoreWaterLoopPumpFlows(&restoreResponses, &restoreFailures);
-        const QString restoreDetail = restoreFailures.isEmpty()
-            ? QString()
-            : QStringLiteral("；流速恢复失败：%1").arg(restoreFailures.join(QStringLiteral("；")));
-        setWaterPumpStatus(QStringLiteral("启动循环失败：液位传感器 01 读取失败：%1%2")
-                               .arg(errorMessage, restoreDetail),
-                           false);
+    bool levelReadRetried = false;
+    QString firstReadError;
+    if (!readWaterLoopLevel(&currentLevel, &levelResponse, &errorMessage, &levelReadRetried, &firstReadError)) {
+        failStart(QStringLiteral("液位传感器 01 读取失败：%1").arg(errorMessage));
         setLiquidLevelStatus(QStringLiteral("水循环启动前读取液位失败：%1").arg(errorMessage), false);
         return;
     }
+    if (levelReadRetried) {
+        setWaterPumpStatus(QStringLiteral("水循环启动前液位首次读取失败（%1），重试后恢复：%2 cm")
+                               .arg(firstReadError)
+                               .arg(currentLevel, 0, 'f', 1),
+                           true);
+    }
 
     const WaterLoopPumpMode mode = waterLoopPumpModeForLevel(currentLevel);
+    if (mode != WaterLoopPumpMode::SupplyOnly) {
+        m_supplyButtonWaitingForRange = false;
+    }
     QStringList pumpResponses;
     QStringList pumpFailures;
     if (!applyWaterLoopPumpMode(mode, &pumpResponses, &pumpFailures)) {
-        QStringList stopResponses;
-        QStringList stopFailures;
-        applyWaterLoopPumpMode(WaterLoopPumpMode::Stopped, &stopResponses, &stopFailures);
-        QStringList restoreResponses;
-        QStringList restoreFailures;
-        restoreWaterLoopPumpFlows(&restoreResponses, &restoreFailures);
-        pumpFailures.append(stopFailures);
-        pumpFailures.append(restoreFailures);
-        setWaterPumpStatus(QStringLiteral("启动循环失败：无法按液位切换水泵：%1")
-                               .arg(pumpFailures.join(QStringLiteral("；"))),
-                           false);
+        failStart(QStringLiteral("无法按液位切换水泵：%1").arg(pumpFailures.join(QStringLiteral("；"))));
         return;
     }
 
@@ -7171,15 +7027,17 @@ void DeviceMonitorPage::startWaterLoop()
     refreshWaterPumpUi();
 
     const QByteArray readFrame = LiquidLevelClient::buildReadLevelFrame(LiquidLevelClient::kDefaultAddress);
-    setLiquidLevelStatus(QStringLiteral("水循环监控液位：%1 cm\n监控区间：13.0-15.0 cm\n发送：%2\n响应：%3")
+    setLiquidLevelStatus(QStringLiteral("水循环监控液位：%1 cm\n监控区间：%2-%3 cm\n发送：%4\n响应：%5")
                              .arg(currentLevel, 0, 'f', 1)
+                             .arg(kWaterLoopLowerLevelCentimeters, 0, 'f', 1)
+                             .arg(kWaterLoopUpperLevelCentimeters, 0, 'f', 1)
                              .arg(LiquidLevelClient::frameToHex(readFrame), LiquidLevelClient::frameToHex(levelResponse)),
                          true);
-    setWaterPumpStatus(QStringLiteral("液位自动水循环启动：当前液位 %1 cm，%2；每 15 秒读取一次液位；02/03 流速均为 %3 mL/min；流速响应 %4；泵响应 %5")
+    setWaterPumpStatus(QStringLiteral("液位自动水循环启动：当前液位 %1 cm，%2；采样周期 %3 ms；02/03 流速均为 %4 mL/min；响应 %5")
                            .arg(currentLevel, 0, 'f', 1)
                            .arg(waterLoopPumpModeText(mode))
-                           .arg(kWaterLoopFlowMlPerMin, 0, 'f', 1)
-                           .arg(flowResponses.join(QStringLiteral("；")))
+                           .arg(kWaterLoopMonitorIntervalMs)
+                           .arg(waterLoopFlowMlPerMinForMode(mode), 0, 'f', 1)
                            .arg(pumpResponses.join(QStringLiteral("；"))),
                        true);
 }
@@ -7187,22 +7045,22 @@ void DeviceMonitorPage::startWaterLoop()
 void DeviceMonitorPage::stopWaterLoop()
 {
     m_waterLoopActive = false;
+    m_supplyButtonWaitingForRange = false;
     if (m_waterLoopMonitorThread != nullptr) {
         m_waterLoopMonitorThread->stopMonitoring();
-    }
-    if (m_tank2FillActive) {
-        m_tank2FillTimer.stop();
-        m_tank2FillActive = false;
-        refreshWaterPumpUi();
     }
 
     QStringList responses;
     QStringList failures;
     const bool stopped = applyWaterLoopPumpMode(WaterLoopPumpMode::Stopped, &responses, &failures);
-    m_waterLoopPumpMode = WaterLoopPumpMode::Stopped;
     QStringList restoreResponses;
     QStringList restoreFailures;
-    const bool restored = restoreWaterLoopPumpFlows(&restoreResponses, &restoreFailures);
+    // Changing the flow after a failed stop could increase an unconfirmed
+    // running supply pump back to its pre-loop fill rate.
+    const bool restored = stopped && restoreWaterLoopPumpFlows(&restoreResponses, &restoreFailures);
+    if (stopped) {
+        m_waterLoopPumpMode = WaterLoopPumpMode::Stopped;
+    }
     responses.append(restoreResponses);
     failures.append(restoreFailures);
     refreshWaterPumpUi();
@@ -7230,70 +7088,109 @@ void DeviceMonitorPage::pollWaterLoopLevel()
     double currentLevel = 0.0;
     QByteArray levelResponse;
     QString errorMessage;
-    if (!readWaterLoopLevel(&currentLevel, &levelResponse, &errorMessage)) {
-        setWaterPumpStatus(QStringLiteral("水循环液位监控读取失败：%1；保持当前泵状态，15 秒后重试")
+    bool levelReadRetried = false;
+    QString firstReadError;
+    if (!readWaterLoopLevel(&currentLevel, &levelResponse, &errorMessage, &levelReadRetried, &firstReadError)) {
+        stopWaterLoop();
+        setWaterPumpStatus(QStringLiteral("水循环液位监控读取失败：%1；自动监控已停止，已执行停泵，执行结果见前述日志")
                                .arg(errorMessage),
                            false);
         setLiquidLevelStatus(QStringLiteral("水循环液位监控读取失败：%1").arg(errorMessage), false);
         return;
     }
+    if (levelReadRetried) {
+        setWaterPumpStatus(QStringLiteral("水循环液位首次读取失败（%1），重试后恢复：%2 cm；自动监控继续运行")
+                               .arg(firstReadError)
+                               .arg(currentLevel, 0, 'f', 1),
+                           true);
+    }
 
-    const WaterLoopPumpMode mode = waterLoopPumpModeForLevel(currentLevel);
+    // The 03 start button changes to circulation as soon as its filling run
+    // first enters the requested 12–14 cm range. The dedicated circulation
+    // button keeps the existing correction target of 13 cm.
+    const WaterLoopPumpMode previousMode = m_supplyButtonWaitingForRange
+        ? WaterLoopPumpMode::Stopped : m_waterLoopPumpMode;
+    const WaterLoopPumpMode mode = waterLoopPumpModeForLevel(currentLevel, previousMode);
     QStringList pumpResponses;
     QStringList pumpFailures;
     if (mode != m_waterLoopPumpMode
         && !applyWaterLoopPumpMode(mode, &pumpResponses, &pumpFailures)) {
-        m_waterLoopActive = false;
-        if (m_waterLoopMonitorThread != nullptr) {
-            m_waterLoopMonitorThread->stopMonitoring();
-        }
-        QStringList stopResponses;
-        QStringList stopFailures;
-        applyWaterLoopPumpMode(WaterLoopPumpMode::Stopped, &stopResponses, &stopFailures);
-        QStringList restoreResponses;
-        QStringList restoreFailures;
-        restoreWaterLoopPumpFlows(&restoreResponses, &restoreFailures);
-        m_waterLoopPumpMode = WaterLoopPumpMode::Stopped;
-        refreshWaterPumpUi();
-        stopResponses.append(restoreResponses);
-        stopFailures.append(restoreFailures);
-        setWaterPumpStatus(QStringLiteral("水循环泵状态切换失败，自动监控已停止：%1；停止泵结果：%2%3")
-                               .arg(pumpFailures.join(QStringLiteral("；")))
-                               .arg(stopResponses.join(QStringLiteral("；")))
-                               .arg(stopFailures.isEmpty()
-                                       ? QString()
-                                       : QStringLiteral("；停止失败：%1").arg(stopFailures.join(QStringLiteral("；")))),
+        stopWaterLoop();
+        setWaterPumpStatus(QStringLiteral("水循环流速或泵状态切换失败，自动监控已停止：%1；已执行停泵，执行结果见前述日志")
+                               .arg(pumpFailures.join(QStringLiteral("；"))),
                            false);
         return;
     }
 
+    if (m_supplyButtonWaitingForRange && mode != WaterLoopPumpMode::SupplyOnly) {
+        m_supplyButtonWaitingForRange = false;
+        setWaterPumpStatus(mode == WaterLoopPumpMode::Both
+                ? QStringLiteral("抽入水泵自动上水已进入 12–14 cm，已启动双泵水循环")
+                : QStringLiteral("抽入水泵自动上水已超过 14 cm，已停止入水并切换为排水至 13 cm"),
+            true);
+    }
     m_waterLoopPumpMode = mode;
     const QByteArray readFrame = LiquidLevelClient::buildReadLevelFrame(LiquidLevelClient::kDefaultAddress);
-    setLiquidLevelStatus(QStringLiteral("水循环监控液位：%1 cm\n监控区间：13.0-15.0 cm\n发送：%2\n响应：%3")
+    setLiquidLevelStatus(QStringLiteral("水循环监控液位：%1 cm\n监控区间：%2-%3 cm\n发送：%4\n响应：%5")
                              .arg(currentLevel, 0, 'f', 1)
+                             .arg(kWaterLoopLowerLevelCentimeters, 0, 'f', 1)
+                             .arg(kWaterLoopUpperLevelCentimeters, 0, 'f', 1)
                              .arg(LiquidLevelClient::frameToHex(readFrame), LiquidLevelClient::frameToHex(levelResponse)),
                          true);
     const QString pumpResult = pumpResponses.isEmpty()
         ? QStringLiteral("泵状态保持不变")
-        : QStringLiteral("泵响应 %1").arg(pumpResponses.join(QStringLiteral("；")));
-    setWaterPumpStatus(QStringLiteral("水循环 15 秒监控：液位 %1 cm，%2；%3")
+        : QStringLiteral("响应 %1").arg(pumpResponses.join(QStringLiteral("；")));
+    setWaterPumpStatus(QStringLiteral("水循环监控（%1 ms）：液位 %2 cm，%3；02/03 流速均为 %4 mL/min；%5")
+                           .arg(kWaterLoopMonitorIntervalMs)
                            .arg(currentLevel, 0, 'f', 1)
-                           .arg(waterLoopPumpModeText(mode), pumpResult),
+                           .arg(waterLoopPumpModeText(mode))
+                           .arg(waterLoopFlowMlPerMinForMode(mode), 0, 'f', 1)
+                           .arg(pumpResult),
                        true);
 }
 
-bool DeviceMonitorPage::readWaterLoopLevel(double* centimeters, QByteArray* response, QString* errorMessage)
+bool DeviceMonitorPage::readWaterLoopLevel(double* centimeters, QByteArray* response, QString* errorMessage,
+                                           bool* retried, QString* firstReadError)
 {
     using LiquidLevelClient = panthera::adapters::liquidlevel::LiquidLevelModbusClient;
 
+    if (retried != nullptr) {
+        *retried = false;
+    }
+    if (firstReadError != nullptr) {
+        firstReadError->clear();
+    }
     QString levelError;
     bool levelReadOk = false;
     if (openSharedRs485ForLiquidLevel(&levelError)) {
-        levelReadOk = m_liquidLevelClient.readLevelMillimeters(
-            LiquidLevelClient::kDefaultAddress,
-            centimeters,
-            &levelError,
-            response);
+        QString initialReadError;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            levelReadOk = m_liquidLevelClient.readLevelMillimeters(
+                LiquidLevelClient::kDefaultAddress,
+                centimeters,
+                &levelError,
+                response);
+            if (levelReadOk && waterLoopPumpModeForLevel(*centimeters) == WaterLoopPumpMode::Stopped) {
+                levelReadOk = false;
+                levelError = QStringLiteral("液位读数无效：%1 cm").arg(*centimeters);
+            }
+            if (levelReadOk) {
+                if (retried != nullptr && attempt > 0) {
+                    *retried = true;
+                }
+                break;
+            }
+            if (attempt == 0) {
+                initialReadError = levelError;
+                if (firstReadError != nullptr) {
+                    *firstReadError = levelError;
+                }
+                QThread::msleep(kWaterLoopLevelRetryDelayMs);
+            } else {
+                levelError = QStringLiteral("连续两次读取液位失败：首次 %1；重试 %2")
+                                 .arg(initialReadError, levelError);
+            }
+        }
     }
 
     QString restoreError;
@@ -7332,12 +7229,7 @@ bool DeviceMonitorPage::applyWaterLoopPumpMode(
         return false;
     }
 
-    const std::array<bool, 2> shouldRun {
-        mode == WaterLoopPumpMode::SupplyOnly || mode == WaterLoopPumpMode::Both,
-        mode == WaterLoopPumpMode::ReturnOnly || mode == WaterLoopPumpMode::Both
-    };
-    bool allOk = true;
-    const auto issueState = [this, responses, failures, &allOk](int pumpIndex, bool run) {
+    const auto issueState = [this, responses, failures](int pumpIndex, bool run) {
         QString errorMessage;
         QByteArray response;
         const bool ok = run
@@ -7345,32 +7237,26 @@ bool DeviceMonitorPage::applyWaterLoopPumpMode(
             : m_waterPumpClient.stopPump(waterPumpAddress(pumpIndex), &errorMessage, &response);
         const QString action = run ? QStringLiteral("启动") : QStringLiteral("停止");
         if (ok) {
+            if (!run) {
+                m_manualWaterPumpRunning[static_cast<size_t>(pumpIndex)] = false;
+            }
             if (responses != nullptr) {
                 responses->push_back(QStringLiteral("%1 %2 %3")
                                          .arg(waterPumpAddressText(pumpIndex), action, waterPumpResponseText(response)));
             }
-            return;
+            return true;
         }
-        allOk = false;
         if (failures != nullptr) {
             failures->push_back(QStringLiteral("%1（%2）%3失败：%4")
                                     .arg(waterPumpName(pumpIndex), waterPumpAddressText(pumpIndex), action, errorMessage));
         }
+        return false;
     };
 
-    // Start required pumps before stopping an unneeded pump so a transition
-    // never leaves the water path with both pumps off unless the target mode
-    // is explicitly Stopped.
-    for (int index = 0; index < 2; ++index) {
-        if (shouldRun.at(static_cast<size_t>(index))) {
-            issueState(index, true);
-        }
-    }
-    for (int index = 0; index < 2; ++index) {
-        if (!shouldRun.at(static_cast<size_t>(index))) {
-            issueState(index, false);
-        }
-    }
+    const bool allOk = issueWaterLoopPumpCommands(mode, issueState,
+        [this, responses, failures](double flow) {
+            return applySharedWaterPumpFlow(flow, responses, failures);
+        });
 
     if (allOk) {
         m_waterLoopPumpMode = mode;

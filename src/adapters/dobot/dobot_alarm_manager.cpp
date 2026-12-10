@@ -13,6 +13,7 @@ namespace panthera::adapters::dobot {
 namespace {
 
 constexpr int kDefaultPollIntervalMs = 750;
+constexpr int kOperatorEnableConfirmationTimeoutMs = 5000;
 constexpr int kRobotModeEnabled = 5;
 constexpr int kRobotModeRunning = 7;
 constexpr int kRobotModeSingleMove = 8;
@@ -57,6 +58,19 @@ DobotAlarmManager::DobotAlarmManager(
 {
     m_pollTimer.setInterval(kDefaultPollIntervalMs);
     connect(&m_pollTimer, &QTimer::timeout, this, &DobotAlarmManager::pollNow);
+    m_operatorEnableConfirmationTimer.setSingleShot(true);
+    m_operatorEnableConfirmationTimer.setInterval(kOperatorEnableConfirmationTimeoutMs);
+    connect(&m_operatorEnableConfirmationTimer, &QTimer::timeout, this, [this]() {
+        if (!m_operatorEnableConfirmationPending) {
+            return;
+        }
+        m_operatorEnableConfirmationPending = false;
+        if (m_status.restartRequired && !m_status.active) {
+            m_status.details = QStringLiteral("人工上使能确认超时：控制器未在 %1 秒内进入 RobotMode=5，拖拽保持禁用。")
+                                   .arg(kOperatorEnableConfirmationTimeoutMs / 1000);
+            emit statusChanged(m_status);
+        }
+    });
 }
 
 DobotAlarmManager::CommandApi DobotAlarmManager::commandApiForClient(DobotControllerClient* client)
@@ -235,6 +249,7 @@ void DobotAlarmManager::applyObservation(int robotMode, const QString& alarmPayl
     }
 
     if (observationHasAlarm(robotMode, alarmPayload)) {
+        cancelRobotEnableConfirmation();
         m_alarmEverRaised = true;
         m_status.active = true;
         m_status.restartRequired = true;
@@ -246,6 +261,16 @@ void DobotAlarmManager::applyObservation(int robotMode, const QString& alarmPayl
             m_safetyKernel->setRobotMotionHealthy(false);
         }
         publishCurrentEvent({}, !wasActive);
+        return;
+    }
+
+    // EnableRobot() is asynchronous on some controller states, especially
+    // immediately after ClearError().  Once the operator has explicitly
+    // requested enable, let the normal status polling finish the confirmation
+    // when the controller eventually reaches ENABLE instead of leaving the
+    // post-reset interlock latched forever after one early DISABLED read.
+    if (m_operatorEnableConfirmationPending && robotMode == kRobotModeEnabled) {
+        completeOperatorEnableConfirmation(robotMode, alarmPayload);
         return;
     }
 
@@ -290,11 +315,17 @@ void DobotAlarmManager::requestReset()
     applyObservation(modeBeforeReset, alarmsBeforeReset);
 
     if (!observationHasAlarm(modeBeforeReset, alarmsBeforeReset)) {
+        const bool controllerRemainsEnabled = modeBeforeReset == kRobotModeEnabled;
         resolveAlarm(
             modeBeforeReset,
             alarmsBeforeReset,
-            QStringLiteral("复位前回读确认报警已解除；未发送 ClearError()。机器人仍需人工上使能。"));
-        const QString message = QStringLiteral("报警已解除，未发送 ClearError()；请另行人工上使能。");
+            controllerRemainsEnabled
+                ? QStringLiteral("复位前回读确认报警已解除；控制器仍处于 RobotMode=5，拖拽功能已恢复。")
+                : QStringLiteral("复位前回读确认报警已解除；未发送 ClearError()。机器人仍需人工上使能。"),
+            true);
+        const QString message = controllerRemainsEnabled
+            ? QStringLiteral("报警已解除，控制器保持使能，拖拽功能已恢复。")
+            : QStringLiteral("报警已解除，未发送 ClearError()；请另行人工上使能。");
         emit resetFinished(true, message);
         return;
     }
@@ -336,16 +367,26 @@ void DobotAlarmManager::requestReset()
         return;
     }
 
+    const bool controllerRemainsEnabled = modeAfterReset == kRobotModeEnabled;
     resolveAlarm(
         modeAfterReset,
         alarmsAfterReset,
-        QStringLiteral("ClearError() 成功，RobotMode/GetErrorID 回读确认报警解除。机器人不会自动使能或恢复运动。"));
-    emit resetFinished(true, QStringLiteral("报警复位成功。请关闭危险区域后，另行执行人工上使能。"));
+        controllerRemainsEnabled
+            ? QStringLiteral("ClearError() 成功，RobotMode=5 且 GetErrorID 为空；控制器保持使能，拖拽功能已恢复。")
+            : QStringLiteral("ClearError() 成功，RobotMode/GetErrorID 回读确认报警解除。机器人仍需人工上使能。"),
+        true);
+    emit resetFinished(
+        true,
+        controllerRemainsEnabled
+            ? QStringLiteral("报警复位成功，控制器保持使能，拖拽功能已恢复。")
+            : QStringLiteral("报警复位成功。请关闭危险区域后，另行执行人工上使能。"));
 }
 
 void DobotAlarmManager::notifyRobotEnabledByOperator()
 {
-    if (m_commandInProgress || !m_status.restartRequired) {
+    m_operatorEnableConfirmationPending = true;
+    m_operatorEnableConfirmationTimer.start();
+    if (m_commandInProgress) {
         return;
     }
     QScopedValueRollback<bool> busyGuard(m_commandInProgress, true);
@@ -363,17 +404,25 @@ void DobotAlarmManager::notifyRobotEnabledByOperator()
         return;
     }
 
-    if (robotMode != kRobotModeEnabled || observationHasAlarm(robotMode, alarmPayload)) {
-        applyObservation(robotMode, alarmPayload);
-        if (!m_status.active) {
-            m_status.details = QStringLiteral("人工上使能未得到安全确认：RobotMode=%1，GetErrorID=%2。")
-                                   .arg(robotMode)
-                                   .arg(alarmPayload);
-            emit statusChanged(m_status);
-        }
-        return;
+    applyObservation(robotMode, alarmPayload);
+    if (m_operatorEnableConfirmationPending && !m_status.active) {
+        m_status.details = QStringLiteral("已收到人工上使能操作，正在等待控制器进入 RobotMode=5；当前 RobotMode=%1，GetErrorID=%2。")
+                               .arg(robotMode)
+                               .arg(alarmPayload);
+        emit statusChanged(m_status);
     }
+}
 
+void DobotAlarmManager::cancelRobotEnableConfirmation()
+{
+    m_operatorEnableConfirmationPending = false;
+    m_operatorEnableConfirmationTimer.stop();
+}
+
+void DobotAlarmManager::completeOperatorEnableConfirmation(int robotMode, const QString& alarmPayload)
+{
+    const bool releasedPostResetInterlock = m_status.restartRequired;
+    cancelRobotEnableConfirmation();
     m_status.communicationHealthy = true;
     m_status.robotMode = robotMode;
     m_status.rawAlarmPayload = alarmPayload.trimmed();
@@ -387,21 +436,32 @@ void DobotAlarmManager::notifyRobotEnabledByOperator()
         m_safetyKernel->setRobotMotionHealthy(true);
     }
     emit statusChanged(m_status);
-    publishCurrentEvent(m_status.details, true);
+    if (releasedPostResetInterlock) {
+        publishCurrentEvent(m_status.details, true);
+    }
 }
 
-void DobotAlarmManager::resolveAlarm(int robotMode, const QString& alarmPayload, const QString& details)
+void DobotAlarmManager::resolveAlarm(
+    int robotMode,
+    const QString& alarmPayload,
+    const QString& details,
+    bool restoreMotionIfControllerRemainsEnabled)
 {
+    const bool motionRestored = restoreMotionIfControllerRemainsEnabled
+        && robotMode == kRobotModeEnabled
+        && alarmPayloadIsClear(alarmPayload);
     m_status.communicationHealthy = true;
     m_status.robotMode = robotMode;
     m_status.rawAlarmPayload = alarmPayload.trimmed();
     m_status.alarmCodes.clear();
     m_status.active = false;
-    m_status.restartRequired = true;
+    m_status.restartRequired = !motionRestored;
+    if (motionRestored) {
+        m_status.kind = DobotAlarmKind::None;
+    }
     m_status.details = details;
     if (m_safetyKernel != nullptr) {
-        // ClearError is not allowed to release the medical motion interlock.
-        m_safetyKernel->setRobotMotionHealthy(false);
+        m_safetyKernel->setRobotMotionHealthy(motionRestored);
     }
     emit statusChanged(m_status);
     publishCurrentEvent(details, true);

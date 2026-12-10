@@ -34,8 +34,10 @@ struct DobotAlarmStatus {
 };
 
 // Monitors and resets DOBOT alarms through the existing controller client.
-// It deliberately has no EnableRobot/Continue operation: resetting an alarm
-// and restarting robot motion are separate operator actions.
+// It deliberately has no EnableRobot/Continue operation. After a reset it
+// reflects the verified controller state: motion is restored only when the
+// controller still reports ENABLE; a disabled controller still requires a
+// separate operator enable action.
 class DobotAlarmManager final : public QObject {
     Q_OBJECT
 
@@ -71,6 +73,7 @@ public slots:
     void pollNow();
     void requestReset();
     void notifyRobotEnabledByOperator();
+    void cancelRobotEnableConfirmation();
 
 signals:
     void statusChanged(const panthera::adapters::dobot::DobotAlarmStatus& status);
@@ -82,7 +85,12 @@ private:
     bool readRobotStatus(int* robotMode, QString* alarmPayload, QString* errorMessage);
     bool observationHasAlarm(int robotMode, const QString& alarmPayload) const;
     void applyObservation(int robotMode, const QString& alarmPayload);
-    void resolveAlarm(int robotMode, const QString& alarmPayload, const QString& details);
+    void completeOperatorEnableConfirmation(int robotMode, const QString& alarmPayload);
+    void resolveAlarm(
+        int robotMode,
+        const QString& alarmPayload,
+        const QString& details,
+        bool restoreMotionIfControllerRemainsEnabled = false);
     void markCommunicationFailure(const QString& details);
     void failReset(const QString& details);
     void publishCurrentEvent(const QString& details = {}, bool force = false);
@@ -93,11 +101,13 @@ private:
     panthera::core::SafetyKernel* m_safetyKernel {nullptr};
     panthera::core::EventBus* m_eventBus {nullptr};
     QTimer m_pollTimer;
+    QTimer m_operatorEnableConfirmationTimer;
     DobotAlarmStatus m_status;
     QString m_lastPublishedSignature;
     bool m_collisionLatched {false};
     bool m_alarmEverRaised {false};
     bool m_commandInProgress {false};
+    bool m_operatorEnableConfirmationPending {false};
 };
 
 }  // namespace panthera::adapters::dobot
